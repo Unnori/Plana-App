@@ -1,0 +1,94 @@
+﻿name: Windows Verify and Build
+
+on:
+  push:
+    branches:
+      - ci/windows-verify-build
+
+jobs:
+  verify-and-build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: 'stable'
+          cache: true
+
+      - name: Check Flutter environment
+        run: flutter --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze changed files (strict)
+        run: flutter analyze lib/core/platform/windows_semantics.dart test/windows_semantics_tree_test.dart test/desktop_tab_semantics_test.dart
+
+      - name: Analyze project
+        run: flutter analyze
+
+      - name: Run Windows semantics regression tests
+        run: flutter test test/windows_semantics_tree_test.dart test/desktop_tab_semantics_test.dart
+
+      - name: Stage official Microsoft ONNX Runtime 1.22.0 from NuGet
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $PWD 'build/windows/x64/plugins/flutter_onnxruntime/onnxruntime/onnxruntime-win-x64-1.22.0'
+          $incDir = Join-Path $target 'include'
+          $libDir = Join-Path $target 'lib'
+          New-Item -ItemType Directory -Path $incDir, $libDir -Force | Out-Null
+          $nupkg = Join-Path $env:RUNNER_TEMP 'onnxruntime-1.22.0.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'onnxruntime-1.22.0'
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/1.22.0' -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $extract -Force
+          Copy-Item -Path (Join-Path $extract 'build/native/include/*') -Destination $incDir -Force
+          Copy-Item -Path (Join-Path $extract 'runtimes/win-x64/native/*') -Destination $libDir -Force
+          Get-ChildItem -Path $incDir, $libDir | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Build Windows x64 Release
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+        run: flutter build windows --release --no-pub
+
+      - name: Stage portable bundle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./tool/windows_runtime_files.ps1
+          $release = Join-Path $PWD 'build/windows/x64/runner/Release'
+          $bundle = Join-Path $PWD 'dist/Plana-Windows-1.2.5-windows.67-fix-x64'
+          New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+          Get-PlanaRuntimeFiles $release | ForEach-Object {
+            $rel = $_.FullName.Substring($release.Length + 1)
+            $dst = Join-Path $bundle $rel
+            New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $dst
+          }
+          foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md')) {
+            if (Test-Path -LiteralPath $doc) {
+              Copy-Item -LiteralPath $doc -Destination $bundle
+            }
+          }
+          $redistDirs = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT' -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+          if ($redistDirs) {
+            $crt = $redistDirs[0].FullName
+            Write-Host "Bundling VC++ CRT DLLs from: $crt"
+            foreach ($dll in Get-ChildItem -LiteralPath $crt -Filter '*.dll' -File) {
+              $dst = Join-Path $bundle $dll.Name
+              if (!(Test-Path -LiteralPath $dst)) {
+                Copy-Item -LiteralPath $dll.FullName -Destination $dst
+              }
+            }
+          }
+          Get-ChildItem -LiteralPath $bundle | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Windows portable bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Plana-Windows-1.2.5-windows.67-fix-x64
+          path: dist/Plana-Windows-1.2.5-windows.67-fix-x64
+          retention-days: 7
